@@ -119,3 +119,26 @@ class ThermalObserverRC:
         t_eq = self.t_ambient + self.r_th * p_tx_block
         self.t_est += (t_eq - self.t_est) * (1.0 - np.exp(-block_duration / self.tau))
         return self.t_est
+
+import torch
+import torch.nn as nn
+
+# ==============================================================================
+# ÉTAPE 3 : Capteur thermique virtuel par réseau récurrent lent (GRU léger)
+# ==============================================================================
+class SlowThermalGRU(nn.Module):
+    """
+    Boucle lente : Estime l'état thermique (ou la correction de coefficients)
+    à partir de l'historique de puissance moyenne et du facteur de crête (PAPR).
+    Coût amorti par échantillon quasi nul (exécuté 1 fois par bloc).
+    """
+
+    def __init__(self, input_dim: int = 2, hidden_dim: int = 12, output_dim: int = 1):
+        super().__init__()
+        self.gru = nn.GRU(input_size=input_dim, hidden_size=hidden_dim, batch_first=True)
+        self.head = nn.Linear(hidden_dim, output_dim)
+
+    def forward(self, x_seq: torch.Tensor, h_prev: torch.Tensor | None = None):
+        out, h_next = self.gru(x_seq, h_prev)
+        pred = self.head(out)
+        return pred, h_next
