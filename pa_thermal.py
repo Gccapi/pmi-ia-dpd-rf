@@ -58,3 +58,64 @@ class ThermalMemoryPA:
         self.temp += (t_eq - self.temp) * (1.0 - np.exp(-block_duration / tau))
 
         return y_block, self.temp
+
+
+
+# ==============================================================================
+# ÉTAPE 2 : Références sans IA (GMP rapide + Observateur thermique RC)
+# ==============================================================================
+class FastGMP:
+    """Boucle rapide : Polynôme GMP exécuté à chaque échantillon."""
+
+    def __init__(self, k_a: int = 3, l_a: int = 3, k_b: int = 2, l_b: int = 2, m_b: int = 1):
+        self.k_a, self.l_a = k_a, l_a
+        self.k_b, self.l_b, self.m_b = k_b, l_b, m_b
+        self.coeffs: np.ndarray | None = None
+
+    def build_basis(self, x: np.ndarray) -> np.ndarray:
+        env = np.abs(x)
+        cols = []
+        for k in range(self.k_a):
+            for l in range(self.l_a):
+                x_d = np.roll(x, l)
+                e_d = np.roll(env, l)
+                if l > 0:
+                    x_d[:l] = 0.0
+                    e_d[:l] = 0.0
+                cols.append(x_d * (e_d ** (2 * k)))
+        for k in range(1, self.k_b + 1):
+            for l in range(self.l_b):
+                for m in range(1, self.m_b + 1):
+                    x_d = np.roll(x, l)
+                    e_d = np.roll(env, l + m)
+                    if l > 0:
+                        x_d[:l] = 0.0
+                    e_d[: l + m] = 0.0
+                    cols.append(x_d * (e_d ** (2 * k)))
+        return np.column_stack(cols)
+
+    def fit_ila(self, u_in: np.ndarray, y_out: np.ndarray, reg: float = 1e-6):
+        gain = np.vdot(u_in, y_out) / (np.vdot(u_in, u_in) + 1e-12)
+        phi = self.build_basis(y_out / gain)
+        gram = phi.conj().T @ phi + reg * np.eye(phi.shape[1])
+        self.coeffs = np.linalg.solve(gram, phi.conj().T @ u_in)
+
+    def forward(self, x: np.ndarray) -> np.ndarray:
+        if self.coeffs is None:
+            return x.copy()
+        return self.build_basis(x) @ self.coeffs
+
+
+class ThermalObserverRC:
+    """Capteur virtuel analytique sans IA (filtre RC 1er ordre sur la puissance)."""
+
+    def __init__(self, r_th_est: float, c_th_est: float, t_ambient: float = 25.0):
+        self.r_th = r_th_est
+        self.tau = r_th_est * c_th_est
+        self.t_est = t_ambient
+        self.t_ambient = t_ambient
+
+    def update(self, p_tx_block: float, block_duration: float) -> float:
+        t_eq = self.t_ambient + self.r_th * p_tx_block
+        self.t_est += (t_eq - self.t_est) * (1.0 - np.exp(-block_duration / self.tau))
+        return self.t_est
