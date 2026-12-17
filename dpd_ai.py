@@ -32,7 +32,7 @@ def generate_rf_signal(num_symbols=6000, sps=4, num_taps=33, rms_level=0.48):
     return signal, symbols, delay
 
 # ==========================================
-# MODÈLE D'AMPLIFICATEUR NON-LINÉAIRE AVEC MÉMOIRE
+# MODELE D'AMPLIFICATEUR NON-LINEAIRE AVEC MEMOIRE
 # ==========================================
 def power_amplifier(x):
     """Modèle polynomial avec mémoire (ordres 1, 3, 5 + 2 taps de mémoire)"""
@@ -70,7 +70,7 @@ class LightweightDPD(nn.Module):
             nn.Tanh(),
             nn.Linear(16, 2)
         )
-        # Initialisation proche de 0 (mais non nulle) pour laisser passer le gradient dès le début
+        # Initialisation proche de 0 mais nulle pour laisser passer le gradient dès le début 
         nn.init.normal_(self.net[-1].weight, mean=0.0, std=1e-3)
         nn.init.zeros_(self.net[-1].bias)
         
@@ -91,7 +91,7 @@ MEMORY_DEPTH = 3
 x_train, _, _ = generate_rf_signal(num_symbols=12000, rms_level = 0.68)
 y_train = power_amplifier(x_train) / LINEAR_GAIN  # Sortie PA normalisée
 
-# En ILA : Entrée du NN = sortie PA normalisée | Cible = entrée PA
+# En ILA : Entrée du NN = sortie PA normalisée  /\  Cible = entrée PA
 X_tensor = torch.tensor(extract_features(y_train, MEMORY_DEPTH))
 Y_tensor = torch.tensor(np.stack([x_train.real, x_train.imag], axis=1).astype(np.float32))
 
@@ -114,6 +114,59 @@ for epoch in range(150):
     scheduler.step()
 
 # ==========================================
+#  METRIQUES RF (ACPR, EVM, BER)
+# ==========================================
+def compute_acpr(sig, sps=4, main_bw=0.5, adj_start=0.75, adj_end=1.65):
+    """ACPR en dBc (pire cas entre canal adjacent gauche et droit)."""
+    f, psd = welch(sig, fs=sps, nperseg=min(1024, len(sig)), return_onesided=False)
+    f = np.fft.fftshift(f)
+    psd = np.fft.fftshift(psd)
+
+    main_mask = np.abs(f) <= main_bw
+    adj_low = (f >= -adj_end) & (f <= -adj_start)
+    adj_high = (f >= adj_start) & (f <= adj_end)
+
+    p_main = np.mean(psd[main_mask])
+    p_adj = max(np.mean(psd[adj_low]), np.mean(psd[adj_high]))
+    return 10 * np.log10(p_adj / p_main)
+
+
+def _align_symbols(rx_sig, syms_ref, delay, sps=4):
+    """Extrait les symboles et corrige gain/phase global (égaliseur 1-tap)."""
+    rx_sym = rx_sig[delay : delay + len(syms_ref) * sps : sps]
+    n = min(len(rx_sym), len(syms_ref))
+    rx_sym, ref = rx_sym[:n], syms_ref[:n]
+    alpha = np.vdot(ref, rx_sym) / np.vdot(ref, ref)
+    return rx_sym / alpha, ref
+
+
+def compute_evm(rx_sig, syms_ref, delay, sps=4):
+    """EVM RMS en %."""
+    rx_aligned, ref = _align_symbols(rx_sig, syms_ref, delay, sps)
+    return 100.0 * np.sqrt(np.mean(np.abs(rx_aligned - ref) ** 2) / np.mean(np.abs(ref) ** 2))
+
+
+def compute_ber(rx_sig, syms_ref, delay, sps=4, M=16):
+    """BER (codage de Gray) pour constellation carrée M-QAM normalisée (16, 64, ...)."""
+    rx_aligned, ref = _align_symbols(rx_sig, syms_ref, delay, sps)
+    L = int(np.sqrt(M))                  # 4 pour 16-QAM, 8 pour 64-QAM
+    bits_per_axis = int(np.log2(L))      # 2 pour 16-QAM, 3 pour 64-QAM
+    norm = np.sqrt(2 * (L**2 - 1) / 3)   # sqrt(10) pour 16-QAM, sqrt(42) pour 64-QAM
+
+    def to_gray(vals):
+        idx = np.clip(np.round((vals * norm + (L - 1)) / 2.0), 0, L - 1).astype(int)
+        return idx ^ (idx >> 1)
+
+    xor_re = to_gray(rx_aligned.real) ^ to_gray(ref.real)
+    xor_im = to_gray(rx_aligned.imag) ^ to_gray(ref.imag)
+
+    bit_errors = sum(
+        int(((xor_re >> b) & 1).sum() + ((xor_im >> b) & 1).sum())
+        for b in range(bits_per_axis)
+    )
+    return bit_errors / (2 * bits_per_axis * len(ref))
+
+# ==========================================
 # TEST ET MÉTRIQUES RF (NMSE, PSD, Constellation)
 # ==========================================
 x_test, syms_test, delay = generate_rf_signal(num_symbols=5000, rms_level = 0.48)
@@ -133,10 +186,17 @@ def compute_nmse(ref, est):
 print(f"NMSE sans DPD : {compute_nmse(x_test, y_no_dpd):.2f} dB")
 print(f"NMSE avec IA-DPD : {compute_nmse(x_test, y_with_dpd):.2f} dB")
 
+d = delay  # utiliser delay - 2 si y_no_dpd et y_dpd sont raccourcis de 2 échantillons
+
+print(f"ACPR idéal (x_test) : {compute_acpr(x_test):.2f} dBc")
+print(f"ACPR sans DPD : {compute_acpr(y_no_dpd):.2f} dBc | avec IA-DPD : {compute_acpr(y_with_dpd):.2f} dBc")
+print(f"EVM  sans DPD : {compute_evm(y_no_dpd, syms_test, d):.2f} %   | avec IA-DPD : {compute_evm(y_with_dpd, syms_test, d):.2f} %")
+print(f"BER  sans DPD : {compute_ber(y_no_dpd, syms_test, d, M=16)*100:.4f} % | avec IA-DPD : {compute_ber(y_with_dpd, syms_test, d, M=16)*100:.4f} %")
+
 # --- Visualisation ---
 fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
 
-# 1. Densité Spectrale de Puissance (PSD)
+# Densité Spectrale de Puissance (PSD)
 for sig, label, col in [(x_test, 'Signal Idéal', 'black'),
                         (y_no_dpd, 'PA sans DPD', 'red'),
                         (y_with_dpd, 'PA avec IA-DPD', 'green')]:
@@ -149,7 +209,7 @@ axes[0].set_ylim([-90, 5])
 axes[0].grid(True)
 axes[0].legend()
 
-# 2. Courbe AM/AM (Linéarité)
+# Courbe AM/AM (Linéarité)
 axes[1].scatter(np.abs(x_test[::10]), np.abs(y_no_dpd[::10]), s=2, color='red', alpha=0.4, label='Sans DPD (Saturation)')
 axes[1].scatter(np.abs(x_test[::10]), np.abs(y_with_dpd[::10]), s=2, color='green', alpha=0.4, label='Avec IA-DPD (Linéarisé)')
 axes[1].plot([0, 1.3], [0, 1.3], 'k--', label='Idéal')
@@ -159,7 +219,7 @@ axes[1].set_ylabel("Amplitude de sortie |y|/G")
 axes[1].grid(True)
 axes[1].legend()
 
-# 3. Constellation 16-QAM (échantillonnée au rythme symbole)
+# Constellation 16-QAM (échantillonnée au rythme symbole)
 rx_no_dpd = y_no_dpd[delay::4][:len(syms_test)]
 rx_with_dpd = y_with_dpd[delay::4][:len(syms_test)]
 axes[2].scatter(rx_no_dpd.real[:1000], rx_no_dpd.imag[:1000], s=8, color='red', alpha=0.5, label='Sans DPD')
