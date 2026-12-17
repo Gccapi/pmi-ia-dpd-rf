@@ -9,15 +9,20 @@ import matplotlib.pyplot as plt
 np.random.seed(42)
 torch.manual_seed(42)
 
+# Paramètre global : basculer entre 16 et 64 en fonction du test qu'on veut
+MOD_ORDER = 64
+
 # ==========================================
 # GÉNÉRATION DU SIGNAL RF (16-QAM suréchantillonné)
 # ==========================================
-def generate_rf_signal(num_symbols=6000, sps=4, num_taps=33, rms_level=0.48):
-    # Symboles 16-QAM normalisés
-    alphabet = np.array([-3, -1, 1, 3])
+def generate_rf_signal(num_symbols=6000, sps=4, num_taps=33, rms_level=0.48, M=16):
+    # Symboles M-QAM carrés normalisés
+    L = int(np.sqrt(M))                          # 4 pour 16-QAM, 8 pour 64-QAM
+    alphabet = np.arange(-(L - 1), L, 2)         # [-3,-1,1,3] ou [-7..7]
+    norm = np.sqrt(2 * (L**2 - 1) / 3)           # sqrt(10) ou sqrt(42)
     re = np.random.choice(alphabet, num_symbols)
     im = np.random.choice(alphabet, num_symbols)
-    symbols = (re + 1j * im) / np.sqrt(10.0)
+    symbols = (re + 1j * im) / norm
     
     # Filtre de mise en forme (bande limitée)
     rrc_filter = firwin(num_taps, cutoff=1.0 / sps, window=('kaiser', 5.0))
@@ -88,7 +93,7 @@ def apply_dpd(model, sig, memory_depth=3):
 # TRAINING (Indirect Learning Architecture)
 # ==========================================
 MEMORY_DEPTH = 3
-x_train, _, _ = generate_rf_signal(num_symbols=12000, rms_level = 0.68)
+x_train, _, _ = generate_rf_signal(num_symbols=12000, rms_level = 0.68, M=MOD_ORDER)
 y_train = power_amplifier(x_train) / LINEAR_GAIN  # Sortie PA normalisée
 
 # En ILA : Entrée du NN = sortie PA normalisée  /\  Cible = entrée PA
@@ -102,6 +107,8 @@ scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=150)
 criterion = nn.MSELoss()
 
 total_params = sum(p.numel() for p in model.parameters())
+
+print(f"=== Configuration : {MOD_ORDER}-QAM ===")
 print(f"Nombre total de paramètres du modèle DPD : {total_params}")
 
 
@@ -166,10 +173,21 @@ def compute_ber(rx_sig, syms_ref, delay, sps=4, M=16):
     )
     return bit_errors / (2 * bits_per_axis * len(ref))
 
+def add_awgn(sig, snr_db, ref_power):
+    """Ajoute un bruit gaussien complexe calibré sur une puissance de référence commune."""
+    if snr_db is None:
+        return sig.copy()
+    rng = np.random.default_rng(42)
+    noise_var = ref_power / (10 ** (snr_db / 10.0))
+    noise = np.sqrt(noise_var / 2.0) * (
+        rng.standard_normal(len(sig)) + 1j * rng.standard_normal(len(sig))
+    )
+    return sig + noise
+
 # ==========================================
 # TEST ET MÉTRIQUES RF (NMSE, PSD, Constellation)
 # ==========================================
-x_test, syms_test, delay = generate_rf_signal(num_symbols=5000, rms_level = 0.48)
+x_test, syms_test, delay = generate_rf_signal(num_symbols=5000, rms_level = 0.48, M=MOD_ORDER)
 
 # Cas 1 : Sans DPD
 y_no_dpd = power_amplifier(x_test) / LINEAR_GAIN
@@ -191,7 +209,20 @@ d = delay  # utiliser delay - 2 si y_no_dpd et y_dpd sont raccourcis de 2 échan
 print(f"ACPR idéal (x_test) : {compute_acpr(x_test):.2f} dBc")
 print(f"ACPR sans DPD : {compute_acpr(y_no_dpd):.2f} dBc | avec IA-DPD : {compute_acpr(y_with_dpd):.2f} dBc")
 print(f"EVM  sans DPD : {compute_evm(y_no_dpd, syms_test, d):.2f} %   | avec IA-DPD : {compute_evm(y_with_dpd, syms_test, d):.2f} %")
-print(f"BER  sans DPD : {compute_ber(y_no_dpd, syms_test, d, M=16)*100:.4f} % | avec IA-DPD : {compute_ber(y_with_dpd, syms_test, d, M=16)*100:.4f} %")
+print(f"BER  sans DPD : {compute_ber(y_no_dpd, syms_test, d, M=MOD_ORDER)*100:.4f} % | avec IA-DPD : {compute_ber(y_with_dpd, syms_test, d, M=MOD_ORDER)*100:.4f} %")
+
+p_ref = np.mean(np.abs(y_with_dpd) ** 2)
+print(f"\n--- Robustesse au bruit canal ({MOD_ORDER}-QAM) ---")
+print(f"{'SNR (dB)':>10} | {'EVM sans/avec (%)':>20} | {'BER sans (%)':>13} | {'BER avec (%)':>13}")
+for snr in [None, 28, 25, 22, 19]:
+    y_no_n = add_awgn(y_no_dpd, snr, p_ref)
+    y_ok_n = add_awgn(y_with_dpd, snr, p_ref)
+    evm_no = compute_evm(y_no_n, syms_test, d)
+    evm_ok = compute_evm(y_ok_n, syms_test, d)
+    ber_no = compute_ber(y_no_n, syms_test, d, M=MOD_ORDER) * 100
+    ber_ok = compute_ber(y_ok_n, syms_test, d, M=MOD_ORDER) * 100
+    label = "Inf (0)" if snr is None else f"{snr:d}"
+    print(f"{label:>10} | {evm_no:7.2f} / {evm_ok:<10.2f} | {ber_no:13.4f} | {ber_ok:13.4f}")
 
 # --- Visualisation ---
 fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
@@ -219,16 +250,22 @@ axes[1].set_ylabel("Amplitude de sortie |y|/G")
 axes[1].grid(True)
 axes[1].legend()
 
-# Constellation 16-QAM (échantillonnée au rythme symbole)
-rx_no_dpd = y_no_dpd[delay::4][:len(syms_test)]
-rx_with_dpd = y_with_dpd[delay::4][:len(syms_test)]
-axes[2].scatter(rx_no_dpd.real[:1000], rx_no_dpd.imag[:1000], s=8, color='red', alpha=0.5, label='Sans DPD')
-axes[2].scatter(rx_with_dpd.real[:1000], rx_with_dpd.imag[:1000], s=8, color='green', alpha=0.6, label='Avec IA-DPD')
-axes[2].set_title("Constellation 16-QAM en sortie")
+# Constellation M-QAM (alignée + vraies cibles théoriques)
+rx_no_al, _ = _align_symbols(y_no_dpd, syms_test, d)
+rx_ok_al, _ = _align_symbols(y_with_dpd, syms_test, d)
+
+L = int(np.sqrt(MOD_ORDER))
+ax_levels = np.arange(-(L - 1), L, 2) / np.sqrt(2 * (L**2 - 1) / 3)
+grid_i, grid_q = np.meshgrid(ax_levels, ax_levels)
+
+axes[2].scatter(rx_no_al.real[:1500], rx_no_al.imag[:1500], s=6, color='red', alpha=0.35, label='Sans DPD')
+axes[2].scatter(rx_ok_al.real[:1500], rx_ok_al.imag[:1500], s=6, color='green', alpha=0.45, label='Avec IA-DPD')
+axes[2].scatter(grid_i, grid_q, marker='+', s=55, color='black', linewidths=1.1, label=f'Cibles {MOD_ORDER}-QAM')
+axes[2].set_title(f"Constellation {MOD_ORDER}-QAM en sortie")
 axes[2].set_xlabel("En phase (I)")
 axes[2].set_ylabel("Quadrature (Q)")
 axes[2].grid(True)
 axes[2].legend()
 
 plt.tight_layout()
-plt.show()
+plt.show()  
