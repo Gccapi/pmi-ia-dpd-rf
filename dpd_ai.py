@@ -93,32 +93,38 @@ def apply_dpd(model, sig, memory_depth=3):
 # TRAINING (Indirect Learning Architecture)
 # ==========================================
 MEMORY_DEPTH = 3
-x_train, _, _ = generate_rf_signal(num_symbols=12000, rms_level = 0.68, M=MOD_ORDER)
-y_train = power_amplifier(x_train) / LINEAR_GAIN  # Sortie PA normalisée
 
-# En ILA : Entrée du NN = sortie PA normalisée  /\  Cible = entrée PA
-X_tensor = torch.tensor(extract_features(y_train, MEMORY_DEPTH))
-Y_tensor = torch.tensor(np.stack([x_train.real, x_train.imag], axis=1).astype(np.float32))
+if __name__ == "__main__":
 
-loader = DataLoader(TensorDataset(X_tensor, Y_tensor), batch_size=512, shuffle=True)
-model = LightweightDPD(in_features=4 * MEMORY_DEPTH)
-optimizer = torch.optim.Adam(model.parameters(), lr=5e-3)
-scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=150)
-criterion = nn.MSELoss()
+    x_train, _, _ = generate_rf_signal(num_symbols=12000, rms_level = 0.68, M=MOD_ORDER)
+    y_train = power_amplifier(x_train) / LINEAR_GAIN  # Sortie PA normalisée
 
-total_params = sum(p.numel() for p in model.parameters())
+    # En ILA : Entrée du NN = sortie PA normalisée  /\  Cible = entrée PA
+    X_tensor = torch.tensor(extract_features(y_train, MEMORY_DEPTH))
+    Y_tensor = torch.tensor(np.stack([x_train.real, x_train.imag], axis=1).astype(np.float32))
 
-print(f"=== Configuration : {MOD_ORDER}-QAM ===")
-print(f"Nombre total de paramètres du modèle DPD : {total_params}")
+    loader = DataLoader(TensorDataset(X_tensor, Y_tensor), batch_size=512, shuffle=True)
+    model = LightweightDPD(in_features=4 * MEMORY_DEPTH)
+    optimizer = torch.optim.Adam(model.parameters(), lr=5e-3)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=150)
+    criterion = nn.MSELoss()
+
+    total_params = sum(p.numel() for p in model.parameters())
+
+    print(f"=== Configuration : {MOD_ORDER}-QAM ===")
+    print(f"Nombre total de paramètres du modèle DPD : {total_params}")
 
 
-for epoch in range(150):
-    for bx, by in loader:
-        optimizer.zero_grad()
-        loss = criterion(model(bx), by)
-        loss.backward()
-        optimizer.step()
-    scheduler.step()
+    for epoch in range(150):
+        for bx, by in loader:
+            optimizer.zero_grad()
+            loss = criterion(model(bx), by)
+            loss.backward()
+            optimizer.step()
+        scheduler.step()
+
+    torch.save(model.state_dict(), f"dpd_{MOD_ORDER}qam.pt")
+    print(f"Modèle sauvegardé : dpd_{MOD_ORDER}qam.pt")
 
 # ==========================================
 #  METRIQUES RF (ACPR, EVM, BER)
@@ -187,85 +193,87 @@ def add_awgn(sig, snr_db, ref_power):
 # ==========================================
 # TEST ET MÉTRIQUES RF (NMSE, PSD, Constellation)
 # ==========================================
-x_test, syms_test, delay = generate_rf_signal(num_symbols=5000, rms_level = 0.48, M=MOD_ORDER)
+if __name__ == "__main__":
 
-# Cas 1 : Sans DPD
-y_no_dpd = power_amplifier(x_test) / LINEAR_GAIN
+    x_test, syms_test, delay = generate_rf_signal(num_symbols=5000, rms_level = 0.48, M=MOD_ORDER)
 
-# Cas 2 : Avec IA-DPD en amont du PA
-x_predistorted = apply_dpd(model, x_test, MEMORY_DEPTH)
-y_with_dpd = power_amplifier(x_predistorted) / LINEAR_GAIN
+    # Cas 1 : Sans DPD
+    y_no_dpd = power_amplifier(x_test) / LINEAR_GAIN
 
-def compute_nmse(ref, est):
-    # On ignore les bords liés au filtre
-    r, e = ref[100:-100], est[100:-100]
-    return 10 * np.log10(np.sum(np.abs(r - e)**2) / np.sum(np.abs(r)**2))
+    # Cas 2 : Avec IA-DPD en amont du PA
+    x_predistorted = apply_dpd(model, x_test, MEMORY_DEPTH)
+    y_with_dpd = power_amplifier(x_predistorted) / LINEAR_GAIN
 
-print(f"NMSE sans DPD : {compute_nmse(x_test, y_no_dpd):.2f} dB")
-print(f"NMSE avec IA-DPD : {compute_nmse(x_test, y_with_dpd):.2f} dB")
+    def compute_nmse(ref, est):
+        # On ignore les bords liés au filtre
+        r, e = ref[100:-100], est[100:-100]
+        return 10 * np.log10(np.sum(np.abs(r - e)**2) / np.sum(np.abs(r)**2))
 
-d = delay  # utiliser delay - 2 si y_no_dpd et y_dpd sont raccourcis de 2 échantillons
+    print(f"NMSE sans DPD : {compute_nmse(x_test, y_no_dpd):.2f} dB")
+    print(f"NMSE avec IA-DPD : {compute_nmse(x_test, y_with_dpd):.2f} dB")
 
-print(f"ACPR idéal (x_test) : {compute_acpr(x_test):.2f} dBc")
-print(f"ACPR sans DPD : {compute_acpr(y_no_dpd):.2f} dBc | avec IA-DPD : {compute_acpr(y_with_dpd):.2f} dBc")
-print(f"EVM  sans DPD : {compute_evm(y_no_dpd, syms_test, d):.2f} %   | avec IA-DPD : {compute_evm(y_with_dpd, syms_test, d):.2f} %")
-print(f"BER  sans DPD : {compute_ber(y_no_dpd, syms_test, d, M=MOD_ORDER)*100:.4f} % | avec IA-DPD : {compute_ber(y_with_dpd, syms_test, d, M=MOD_ORDER)*100:.4f} %")
+    d = delay  # utiliser delay - 2 si y_no_dpd et y_dpd sont raccourcis de 2 échantillons
 
-p_ref = np.mean(np.abs(y_with_dpd) ** 2)
-print(f"\n--- Robustesse au bruit canal ({MOD_ORDER}-QAM) ---")
-print(f"{'SNR (dB)':>10} | {'EVM sans/avec (%)':>20} | {'BER sans (%)':>13} | {'BER avec (%)':>13}")
-for snr in [None, 28, 25, 22, 19]:
-    y_no_n = add_awgn(y_no_dpd, snr, p_ref)
-    y_ok_n = add_awgn(y_with_dpd, snr, p_ref)
-    evm_no = compute_evm(y_no_n, syms_test, d)
-    evm_ok = compute_evm(y_ok_n, syms_test, d)
-    ber_no = compute_ber(y_no_n, syms_test, d, M=MOD_ORDER) * 100
-    ber_ok = compute_ber(y_ok_n, syms_test, d, M=MOD_ORDER) * 100
-    label = "Inf (0)" if snr is None else f"{snr:d}"
-    print(f"{label:>10} | {evm_no:7.2f} / {evm_ok:<10.2f} | {ber_no:13.4f} | {ber_ok:13.4f}")
+    print(f"ACPR idéal (x_test) : {compute_acpr(x_test):.2f} dBc")
+    print(f"ACPR sans DPD : {compute_acpr(y_no_dpd):.2f} dBc | avec IA-DPD : {compute_acpr(y_with_dpd):.2f} dBc")
+    print(f"EVM  sans DPD : {compute_evm(y_no_dpd, syms_test, d):.2f} %   | avec IA-DPD : {compute_evm(y_with_dpd, syms_test, d):.2f} %")
+    print(f"BER  sans DPD : {compute_ber(y_no_dpd, syms_test, d, M=MOD_ORDER)*100:.4f} % | avec IA-DPD : {compute_ber(y_with_dpd, syms_test, d, M=MOD_ORDER)*100:.4f} %")
 
-# --- Visualisation ---
-fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
+    p_ref = np.mean(np.abs(y_with_dpd) ** 2)
+    print(f"\n--- Robustesse au bruit canal ({MOD_ORDER}-QAM) ---")
+    print(f"{'SNR (dB)':>10} | {'EVM sans/avec (%)':>20} | {'BER sans (%)':>13} | {'BER avec (%)':>13}")
+    for snr in [None, 28, 25, 22, 19]:
+        y_no_n = add_awgn(y_no_dpd, snr, p_ref)
+        y_ok_n = add_awgn(y_with_dpd, snr, p_ref)
+        evm_no = compute_evm(y_no_n, syms_test, d)
+        evm_ok = compute_evm(y_ok_n, syms_test, d)
+        ber_no = compute_ber(y_no_n, syms_test, d, M=MOD_ORDER) * 100
+        ber_ok = compute_ber(y_ok_n, syms_test, d, M=MOD_ORDER) * 100
+        label = "Inf (0)" if snr is None else f"{snr:d}"
+        print(f"{label:>10} | {evm_no:7.2f} / {evm_ok:<10.2f} | {ber_no:13.4f} | {ber_ok:13.4f}")
 
-# Densité Spectrale de Puissance (PSD)
-for sig, label, col in [(x_test, 'Signal Idéal', 'black'),
-                        (y_no_dpd, 'PA sans DPD', 'red'),
-                        (y_with_dpd, 'PA avec IA-DPD', 'green')]:
-    f, Pxx = welch(sig, fs=4.0, nperseg=1024, return_onesided=False)
-    axes[0].plot(np.fft.fftshift(f), 10 * np.log10(np.fft.fftshift(Pxx)), label=label, color=col, alpha=0.85)
-axes[0].set_title("Densité Spectrale de Puissance (PSD)")
-axes[0].set_xlabel("Fréquence normalisée")
-axes[0].set_ylabel("Puissance (dB/Hz)")
-axes[0].set_ylim([-90, 5])
-axes[0].grid(True)
-axes[0].legend()
+    # --- Visualisation ---
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
 
-# Courbe AM/AM (Linéarité)
-axes[1].scatter(np.abs(x_test[::10]), np.abs(y_no_dpd[::10]), s=2, color='red', alpha=0.4, label='Sans DPD (Saturation)')
-axes[1].scatter(np.abs(x_test[::10]), np.abs(y_with_dpd[::10]), s=2, color='green', alpha=0.4, label='Avec IA-DPD (Linéarisé)')
-axes[1].plot([0, 1.3], [0, 1.3], 'k--', label='Idéal')
-axes[1].set_title("Caractéristique AM/AM")
-axes[1].set_xlabel("Amplitude d'entrée |x|")
-axes[1].set_ylabel("Amplitude de sortie |y|/G")
-axes[1].grid(True)
-axes[1].legend()
+    # Densité Spectrale de Puissance (PSD)
+    for sig, label, col in [(x_test, 'Signal Idéal', 'black'),
+                            (y_no_dpd, 'PA sans DPD', 'red'),
+                            (y_with_dpd, 'PA avec IA-DPD', 'green')]:
+        f, Pxx = welch(sig, fs=4.0, nperseg=1024, return_onesided=False)
+        axes[0].plot(np.fft.fftshift(f), 10 * np.log10(np.fft.fftshift(Pxx)), label=label, color=col, alpha=0.85)
+    axes[0].set_title("Densité Spectrale de Puissance (PSD)")
+    axes[0].set_xlabel("Fréquence normalisée")
+    axes[0].set_ylabel("Puissance (dB/Hz)")
+    axes[0].set_ylim([-90, 5])
+    axes[0].grid(True)
+    axes[0].legend()
 
-# Constellation M-QAM (alignée + vraies cibles théoriques)
-rx_no_al, _ = _align_symbols(y_no_dpd, syms_test, d)
-rx_ok_al, _ = _align_symbols(y_with_dpd, syms_test, d)
+    # Courbe AM/AM (Linéarité)
+    axes[1].scatter(np.abs(x_test[::10]), np.abs(y_no_dpd[::10]), s=2, color='red', alpha=0.4, label='Sans DPD (Saturation)')
+    axes[1].scatter(np.abs(x_test[::10]), np.abs(y_with_dpd[::10]), s=2, color='green', alpha=0.4, label='Avec IA-DPD (Linéarisé)')
+    axes[1].plot([0, 1.3], [0, 1.3], 'k--', label='Idéal')
+    axes[1].set_title("Caractéristique AM/AM")
+    axes[1].set_xlabel("Amplitude d'entrée |x|")
+    axes[1].set_ylabel("Amplitude de sortie |y|/G")
+    axes[1].grid(True)
+    axes[1].legend()
 
-L = int(np.sqrt(MOD_ORDER))
-ax_levels = np.arange(-(L - 1), L, 2) / np.sqrt(2 * (L**2 - 1) / 3)
-grid_i, grid_q = np.meshgrid(ax_levels, ax_levels)
+    # Constellation M-QAM (alignée + vraies cibles théoriques)
+    rx_no_al, _ = _align_symbols(y_no_dpd, syms_test, d)
+    rx_ok_al, _ = _align_symbols(y_with_dpd, syms_test, d)
 
-axes[2].scatter(rx_no_al.real[:1500], rx_no_al.imag[:1500], s=6, color='red', alpha=0.35, label='Sans DPD')
-axes[2].scatter(rx_ok_al.real[:1500], rx_ok_al.imag[:1500], s=6, color='green', alpha=0.45, label='Avec IA-DPD')
-axes[2].scatter(grid_i, grid_q, marker='+', s=55, color='black', linewidths=1.1, label=f'Cibles {MOD_ORDER}-QAM')
-axes[2].set_title(f"Constellation {MOD_ORDER}-QAM en sortie")
-axes[2].set_xlabel("En phase (I)")
-axes[2].set_ylabel("Quadrature (Q)")
-axes[2].grid(True)
-axes[2].legend()
+    L = int(np.sqrt(MOD_ORDER))
+    ax_levels = np.arange(-(L - 1), L, 2) / np.sqrt(2 * (L**2 - 1) / 3)
+    grid_i, grid_q = np.meshgrid(ax_levels, ax_levels)
 
-plt.tight_layout()
-plt.show()  
+    axes[2].scatter(rx_no_al.real[:1500], rx_no_al.imag[:1500], s=6, color='red', alpha=0.35, label='Sans DPD')
+    axes[2].scatter(rx_ok_al.real[:1500], rx_ok_al.imag[:1500], s=6, color='green', alpha=0.45, label='Avec IA-DPD')
+    axes[2].scatter(grid_i, grid_q, marker='+', s=55, color='black', linewidths=1.1, label=f'Cibles {MOD_ORDER}-QAM')
+    axes[2].set_title(f"Constellation {MOD_ORDER}-QAM en sortie")
+    axes[2].set_xlabel("En phase (I)")
+    axes[2].set_ylabel("Quadrature (Q)")
+    axes[2].grid(True)
+    axes[2].legend()
+
+    plt.tight_layout()
+    plt.show()  
